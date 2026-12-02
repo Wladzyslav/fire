@@ -9,16 +9,21 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import roc_auc_score, f1_score
 import joblib
 import io
+import os
 import time
 
-# ВСТАВЬТЕ ВАШ КЛЮЧ NASA FIRMS СЮДА:
-NASA_MAP_KEY = "b53f421abd6b3c6a5ec121d2c7296bde"
+# Ключ берется из переменной окружения или вводится при запуске (чтобы не светить в GitHub)
+NASA_MAP_KEY = os.environ.get("NASA_KEY", "")
+if not NASA_MAP_KEY:
+    NASA_MAP_KEY = input("Введите ваш NASA FIRMS MAP_KEY: ").strip()
+
 print("1. Загрузка реальных спутниковых данных NASA FIRMS (VIIRS Global 7d)...")
-nasa_url = f"https://nasa.gov/{NASA_MAP_KEY}/VIIRS_SNPP_NRT/world/7"
+nasa_url = "https://nasa.gov" + NASA_MAP_KEY + "/VIIRS_SNPP_NRT/world/7"
 resp_nasa = requests.get(nasa_url, timeout=30)
+resp_nasa.raise_for_status()
 df_fires = pd.read_csv(io.StringIO(resp_nasa.text))
 
-# Берем реальные подтвержденные очаги (high/nominal confidence) и делаем сэмпл 400 точек для быстрой выгрузки погоды
+# Берем реальные подтвержденные очаги (high/nominal confidence) и делаем сэмпл 400 точек
 df_fires = df_fires[df_fires['confidence'].isin(['h', 'n'])].sample(n=min(400, len(df_fires)), random_state=42)
 df_pos = pd.DataFrame({'lat': df_fires['latitude'].values, 'lon': df_fires['longitude'].values, 'target': 1})
 
@@ -38,7 +43,13 @@ temps, hums, winds, precips = [], [], [], []
 for i in range(0, len(df), 50):
     lat_str = ",".join(map(str, np.round(df['lat'].values[i:i+50], 2)))
     lon_str = ",".join(map(str, np.round(df['lon'].values[i:i+50], 2)))
-    url = f"https://open-meteo.com{lat_str}&longitude={lon_str}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation"
+    url = (
+        "https://open-meteo.com"
+        + lat_str
+        + "&longitude="
+        + lon_str
+        + "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation"
+    )
     resp = requests.get(url, timeout=15).json()
     if isinstance(resp, dict):
         resp = [resp]
@@ -56,7 +67,9 @@ df['lon_sin'], df['lon_cos'] = np.sin(np.radians(df['lon'])), np.cos(np.radians(
 df['vpd_proxy'] = df['temp'] * (100.0 - df['humidity']) / 100.0
 
 features = ['lat_sin', 'lat_cos', 'lon_sin', 'lon_cos', 'temp', 'humidity', 'wind', 'precip', 'vpd_proxy']
-X_train, X_test, y_train, y_test = train_test_split(df[features].values, df['target'].values, test_size=0.2, random_state=42, stratify=df['target'])
+X_train, X_test, y_train, y_test = train_test_split(
+    df[features].values, df['target'].values, test_size=0.2, random_state=42, stratify=df['target']
+)
 
 scaler = StandardScaler()
 X_train = scaler.fit_transform(X_train)
@@ -76,7 +89,10 @@ class FireRiskNet(nn.Module):
 model = FireRiskNet(len(features))
 optimizer = torch.optim.Adam(model.parameters(), lr=0.003)
 criterion = nn.BCELoss()
-loader = DataLoader(TensorDataset(torch.tensor(X_train, dtype=torch.float32), torch.tensor(y_train, dtype=torch.float32).unsqueeze(1)), batch_size=32, shuffle=True, drop_last=True)
+loader = DataLoader(
+    TensorDataset(torch.tensor(X_train, dtype=torch.float32), torch.tensor(y_train, dtype=torch.float32).unsqueeze(1)),
+    batch_size=32, shuffle=True, drop_last=True
+)
 
 for _ in range(40):
     model.train()
@@ -94,3 +110,4 @@ print(f"Метрики на реальных данных NASA -> ROC-AUC: {roc_
 
 torch.save(model.state_dict(), "fire_model.pth")
 joblib.dump(scaler, "scaler.pkl")
+print("Веса fire_model.pth и scaler.pkl успешно сохранены!")

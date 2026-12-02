@@ -40,15 +40,24 @@ def h3_to_latlon(h3_idx):
 def fetch_nasa_fires(api_key):
     domain = "firms.modaps." + "eosdis.nasa.gov"
     path = "/api/area/" + "csv/"
-    url = "https://" + domain + path + api_key + "/VIIRS_SNPP_NRT/world/2"
-    resp = requests.get(url, timeout=25)
-    resp.raise_for_status()
-    df = pd.read_csv(io.StringIO(resp.text))
-    if 'confidence' in df.columns:
-        df_filtered = df[df['confidence'].isin(['h', 'n'])]
-        if not df_filtered.empty:
-            return df_filtered
-    return df
+    sources = ["MODIS_NRT", "VIIRS_NOAA20_NRT", "VIIRS_SNPP_NRT"]
+    
+    for src in sources:
+        url = "https://" + domain + path + api_key.strip() + "/" + src + "/world/5"
+        try:
+            resp = requests.get(url, timeout=25)
+            resp.raise_for_status()
+            text = resp.text.strip()
+            if text.startswith("latitude"):
+                df = pd.read_csv(io.StringIO(text))
+                if not df.empty:
+                    return df, src, ""
+            else:
+                last_msg = f"Ответ NASA ({src}): {text[:120]}"
+        except Exception as e:
+            last_msg = f"Ошибка запроса ({src}): {e}"
+            
+    return pd.DataFrame(), "", last_msg
 
 @st.cache_data(ttl=3600)
 def fetch_live_weather(lats, lons):
@@ -124,12 +133,12 @@ if uploaded_csv is not None:
     df_raw = pd.read_csv(uploaded_csv)
     st.sidebar.success("Данные загружены из CSV-файла.")
 elif nasa_key:
-    try:
-        with st.spinner("Загрузка спутниковых снимков NASA VIIRS за последние 48 часов..."):
-            df_raw = fetch_nasa_fires(nasa_key)
-            st.sidebar.success(f"NASA API: получено {len(df_raw)} тепловых аномалий.")
-    except Exception as e:
-        st.error(f"Ошибка подключения к NASA API: {e}")
+    with st.spinner("Опрос спутниковых группировок NASA (MODIS / VIIRS)..."):
+        df_raw, used_src, err_msg = fetch_nasa_fires(nasa_key)
+        if not df_raw.empty:
+            st.sidebar.success(f"Спутник {used_src}: получено {len(df_raw)} аномалий.")
+        elif err_msg:
+            st.error(err_msg)
 
 if df_raw is None or df_raw.empty:
     st.warning("👈 Введите ваш **NASA FIRMS MAP_KEY** в боковой панели слева (или загрузите CSV-файл с сайта NASA), чтобы построить карту по реальным спутниковым данным.")
@@ -191,7 +200,7 @@ def get_color(prob):
 df_show['color'] = df_show['risk_prob'].apply(get_color)
 
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Активных ячеек H3 (48ч)", len(df_cells))
+c1.metric("Активных ячеек H3 (5 дней)", len(df_cells))
 c2.metric("Отображено по фильтру", len(df_show))
 c3.metric("Критический прогноз (>65%)", len(df_show[df_show['risk_prob'] > 0.65]))
 c4.metric("Макс. мощность огня (FRP)", f"{df_show['frp'].max() if not df_show.empty else 0} МВт")
@@ -214,7 +223,7 @@ st.pydeck_chart(pdk.Deck(
     tooltip={
         "text": (
             "Ячейка H3: {h3_index}\n"
-            "Очагов со спутника (48ч): {fire_count}\n"
+            "Очагов со спутника (5д): {fire_count}\n"
             "Мощность излучения (FRP): {frp} МВт\n"
             "Прогноз риска ИИ: {risk_pct}%\n"
             "Температура: {temp} °C | Влажность: {humidity}%"

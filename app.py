@@ -37,7 +37,7 @@ def h3_to_latlon(h3_idx):
 
 @st.cache_data(ttl=1800)
 def fetch_nasa_fires(api_key):
-    url = f"https://nasa.gov/{api_key}/VIIRS_SNPP_NRT/world/1"
+    url = f"https://nasa.gov{api_key}/VIIRS_SNPP_NRT/world/1"
     resp = requests.get(url, timeout=20)
     resp.raise_for_status()
     df = pd.read_csv(io.StringIO(resp.text))

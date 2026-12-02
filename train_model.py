@@ -12,7 +12,7 @@ import io
 import time
 
 # ВСТАВЬТЕ ВАШ КЛЮЧ NASA FIRMS СЮДА:
-NASA_MAP_KEY = "b53f421abd6b3c6a5ec121d2c7296bdea"
+NASA_MAP_KEY = "b53f421abd6b3c6a5ec121d2c7296bde"
 print("1. Загрузка реальных спутниковых данных NASA FIRMS (VIIRS Global 7d)...")
 nasa_url = f"https://nasa.gov/{NASA_MAP_KEY}/VIIRS_SNPP_NRT/world/7"
 resp_nasa = requests.get(nasa_url, timeout=30)

@@ -4,60 +4,70 @@ import numpy as np
 import h3
 import torch
 import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
 import pydeck as pdk
 import plotly.express as px
+import plotly.graph_objects as go
 import requests
-import joblib
 import certifi
-import json
 import io
-import os
 import time
 from datetime import datetime, timezone
 from pymongo import MongoClient
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score, average_precision_score, f1_score, brier_score_loss, roc_curve
+from sklearn.calibration import calibration_curve
+from sklearn.inspection import permutation_importance
 
-st.set_page_config(page_title="Spatio-Temporal Wildfire AI", layout="wide")
+st.set_page_config(page_title="Spatial AI & BigData Wildfire System", layout="wide")
 
-class SpatioTemporalFireNet(nn.Module):
-    def __init__(self, seq_dim=4, stat_dim=7, hidden_dim=32):
+# --- 1. ПРОДВИНУТАЯ АРХИТЕКТУРА PYTORCH: RESIDUAL TABULAR MLP ---
+class ResidualBlock(nn.Module):
+    def __init__(self, dim, dropout=0.2):
         super().__init__()
-        self.gru = nn.GRU(seq_dim, hidden_dim, num_layers=2, batch_first=True, dropout=0.2)
-        self.attn = nn.Linear(hidden_dim, 1)
-        self.stat_net = nn.Sequential(
-            nn.Linear(stat_dim, 32),
-            nn.BatchNorm1d(32),
-            nn.ReLU()
+        self.block = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.LayerNorm(dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim, dim),
+            nn.LayerNorm(dim)
         )
-        self.classifier = nn.Sequential(
-            nn.Linear(hidden_dim + 32, 32),
-            nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(32, 1),
-            nn.Sigmoid()
-        )
+        self.act = nn.GELU()
 
-    def forward(self, x_seq, x_stat, return_attn=False):
-        gru_out, _ = self.gru(x_seq)
-        weights = torch.softmax(self.attn(gru_out), dim=1)
-        context = torch.sum(gru_out * weights, dim=1)
-        stat_emb = self.stat_net(x_stat)
-        fused = torch.cat([context, stat_emb], dim=1)
-        out = self.classifier(fused)
-        if return_attn:
-            return out, weights.squeeze(-1)
-        return out
+    def forward(self, x):
+        return self.act(x + self.block(x))
 
+class ResidualFireNet(nn.Module):
+    def __init__(self, input_dim, hidden_dim=64):
+        super().__init__()
+        self.in_proj = nn.Sequential(nn.Linear(input_dim, hidden_dim), nn.GELU())
+        self.res1 = ResidualBlock(hidden_dim, dropout=0.2)
+        self.res2 = ResidualBlock(hidden_dim, dropout=0.2)
+        self.head = nn.Sequential(nn.Linear(hidden_dim, 1), nn.Sigmoid())
+
+    def forward(self, x):
+        h = self.in_proj(x)
+        h = self.res1(h)
+        h = self.res2(h)
+        return self.head(h)
+
+# --- 2. ГЕОПРОСТРАНСТВЕННЫЕ ФУНКЦИИ UBER H3 (ГРАФ СОСЕДСТВА k=1, k=2) ---
 def latlon_to_h3(lat, lon, res=3):
     return h3.latlng_to_cell(lat, lon, res) if hasattr(h3, 'latlng_to_cell') else h3.geo_to_h3(lat, lon, res)
 
 def h3_to_latlon(h3_idx):
     return h3.cell_to_latlng(h3_idx) if hasattr(h3, 'cell_to_latlng') else h3.h3_to_geo(h3_idx)
 
-def get_h3_neighbors(h3_idx):
+def get_h3_ring(h3_idx, k):
     if hasattr(h3, 'grid_disk'):
-        return set(h3.grid_disk(h3_idx, 1)) - {h3_idx}
-    return set(h3.k_ring(h3_idx, 1)) - {h3_idx}
+        return set(h3.grid_disk(h3_idx, k)) - set(h3.grid_disk(h3_idx, k - 1))
+    return set(h3.k_ring(h3_idx, k)) - set(h3.k_ring(h3_idx, k - 1))
 
+# --- 3. ПОДКЛЮЧЕНИЕ К NoSQL (MONGODB ATLAS) ---
 @st.cache_resource
 def init_mongo(uri):
     if not uri:
@@ -70,6 +80,7 @@ def init_mongo(uri):
         st.sidebar.error(f"Ошибка MongoDB: {e}")
         return None
 
+# --- 4. СБОР ГЕТЕРОГЕННЫХ ДАННЫХ ---
 @st.cache_data(ttl=1800)
 def fetch_nasa_fires(api_key):
     domain = "firms.modaps." + "eosdis.nasa.gov"
@@ -92,66 +103,155 @@ def fetch_nasa_fires(api_key):
     return pd.DataFrame(), "", last_msg
 
 @st.cache_data(ttl=3600)
-def fetch_7d_weather_sequences(lats, lons):
-    seq_list, meta_docs = [], []
+def fetch_live_weather(lats, lons):
+    weather_docs = []
     w_domain = "api.open-" + "meteo.com"
     w_path = "/v1/forecast?"
-    batch_size = 20
-    for i in range(0, len(lats), batch_size):
-        b_lats = lats[i:i+batch_size]
-        b_lons = lons[i:i+batch_size]
-        exp_len = len(b_lats)
-        lat_s = ",".join(map(str, np.round(b_lats, 2)))
-        lon_s = ",".join(map(str, np.round(b_lons, 2)))
+    for i in range(0, len(lats), 25):
+        lat_s = ",".join(map(str, np.round(lats[i:i+25], 2)))
+        lon_s = ",".join(map(str, np.round(lons[i:i+25], 2)))
         url = (
             "https://" + w_domain + w_path
             + "latitude=" + lat_s + "&longitude=" + lon_s
-            + "&daily=temperature_2m_max,relative_humidity_2m_min,wind_speed_10m_max,precipitation_sum"
-            + "&past_days=6&forecast_days=1&timezone=UTC"
+            + "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation"
         )
-        b_seqs, b_meta = [], []
         try:
-            r = requests.get(url, timeout=20)
+            r = requests.get(url, timeout=15)
             r.raise_for_status()
             resp = r.json()
             if isinstance(resp, dict):
                 resp = [resp]
             for item in resp:
-                d = item.get('daily', {})
-                t = np.nan_to_num(d.get('temperature_2m_max', [20.0]*7), nan=20.0)[:7]
-                h = np.nan_to_num(d.get('relative_humidity_2m_min', [50.0]*7), nan=50.0)[:7]
-                w = np.nan_to_num(d.get('wind_speed_10m_max', [10.0]*7), nan=10.0)[:7]
-                p = np.nan_to_num(d.get('precipitation_sum', [0.0]*7), nan=0.0)[:7]
-                mat = np.stack([t, h, w, p], axis=1)
-                if mat.shape[0] < 7:
-                    mat = np.pad(mat, ((0, 7 - mat.shape[0]), (0, 0)), mode='edge')
-                b_seqs.append(mat)
-                b_meta.append({
-                    "t_today": float(t[-1]), "hum_today": float(h[-1]),
-                    "precip_7d": round(float(np.sum(p)), 1), "series_7d": mat.round(1).tolist()
+                curr = item.get('current', {})
+                weather_docs.append({
+                    "temp": curr.get('temperature_2m', 20.0),
+                    "humidity": curr.get('relative_humidity_2m', 50.0),
+                    "wind": curr.get('wind_speed_10m', 10.0),
+                    "precip": curr.get('precipitation', 0.0),
+                    "raw_meta": {"elevation": item.get("elevation"), "timezone": item.get("timezone")}
                 })
         except Exception:
-            pass
-        while len(b_seqs) < exp_len:
-            mat = np.tile([22.0, 45.0, 12.0, 0.0], (7, 1))
-            b_seqs.append(mat)
-            b_meta.append({"t_today": 22.0, "hum_today": 45.0, "precip_7d": 0.0, "series_7d": mat.tolist()})
-        seq_list.extend(b_seqs[:exp_len])
-        meta_docs.extend(b_meta[:exp_len])
-        time.sleep(0.2)
-    return np.array(seq_list, dtype=np.float32), meta_docs
+            for _ in range(len(lats[i:i+25])):
+                weather_docs.append({"temp": 22.0, "humidity": 45.0, "wind": 10.0, "precip": 0.0, "raw_meta": {}})
+        time.sleep(0.15)
+    return weather_docs
+# --- 5. ОБУЧЕНИЕ И 5-FOLD КРОСС-ВАЛИДАЦИЯ (3 СЕМЕСТР МО) ---
+def train_res_mlp(X_tr, y_tr, X_val):
+    torch.manual_seed(42)
+    model = ResidualFireNet(X_tr.shape[1], hidden_dim=48)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.004, weight_decay=1e-3)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=35)
+    criterion = nn.BCELoss()
+    ds = TensorDataset(torch.tensor(X_tr, dtype=torch.float32), torch.tensor(y_tr, dtype=torch.float32).unsqueeze(1))
+    loader = DataLoader(ds, batch_size=24, shuffle=True, drop_last=True)
+    for _ in range(35):
+        model.train()
+        for bx, by in loader:
+            optimizer.zero_grad()
+            loss = criterion(model(bx), by)
+            loss.backward()
+            optimizer.step()
+        scheduler.step()
+    model.eval()
+    with torch.no_grad():
+        preds = model(torch.tensor(X_val, dtype=torch.float32)).numpy().flatten()
+    return model, preds
 
-@st.cache_resource
-def load_st_model():
-    model = SpatioTemporalFireNet()
-    if os.path.exists("st_fire_model.pth") and os.path.exists("st_scalers.pkl"):
-        model.load_state_dict(torch.load("st_fire_model.pth", map_location=torch.device('cpu')))
-        scalers = joblib.load("st_scalers.pkl")
-        model.eval()
-        return model, scalers, True
-    return model, None, False
-st.title("🌍 Spatio-Temporal система прогнозирования пожаров (GRU-Attention + H3)")
-st.markdown("Магистерский проект (3 семестр МО): **NASA FIRMS + Open-Meteo (7d) ➔ MongoDB (NoSQL) ➔ GRU-Attention & XAI**")
+@st.cache_resource(show_spinner=False)
+def run_5fold_experiment(_df_cells, _h3_counts, _h3_frp):
+    pos_df = _df_cells[['lat', 'lon', 'temp', 'humidity', 'wind', 'precip', 'lag1_fires', 'lag2_fires', 'lag1_frp']].copy()
+    pos_df['target'] = 1
+
+    np.random.seed(42)
+    n_neg = len(pos_df)
+    neg_lats = np.random.uniform(-45, 70, n_neg)
+    neg_lons = np.random.uniform(-140, 160, n_neg)
+    neg_h3 = [latlon_to_h3(la, lo, 3) for la, lo in zip(neg_lats, neg_lons)]
+    neg_w = fetch_live_weather(neg_lats, neg_lons)
+
+    neg_df = pd.DataFrame({
+        'lat': neg_lats, 'lon': neg_lons,
+        'temp': [d['temp'] for d in neg_w],
+        'humidity': [d['humidity'] for d in neg_w],
+        'wind': [d['wind'] for d in neg_w],
+        'precip': [d['precip'] for d in neg_w],
+        'lag1_fires': [sum(_h3_counts.get(nb, 0) for nb in get_h3_ring(idx, 1)) for idx in neg_h3],
+        'lag2_fires': [sum(_h3_counts.get(nb, 0) for nb in get_h3_ring(idx, 2)) for idx in neg_h3],
+        'lag1_frp': [np.mean([_h3_frp.get(nb, 0.0) for nb in get_h3_ring(idx, 1)]) for idx in neg_h3],
+        'target': 0
+    })
+
+    full_df = pd.concat([pos_df, neg_df], ignore_index=True)
+    full_df['lat_sin'], full_df['lat_cos'] = np.sin(np.radians(full_df['lat'])), np.cos(np.radians(full_df['lat']))
+    full_df['lon_sin'], full_df['lon_cos'] = np.sin(np.radians(full_df['lon'])), np.cos(np.radians(full_df['lon']))
+    full_df['vpd_proxy'] = full_df['temp'] * (100.0 - full_df['humidity']) / 100.0
+    full_df['log_lag1'] = np.log1p(full_df['lag1_fires'])
+    full_df['log_lag2'] = np.log1p(full_df['lag2_fires'])
+
+    feat_cols = ['lat_sin', 'lat_cos', 'lon_sin', 'lon_cos', 'temp', 'humidity', 'wind', 'precip', 'vpd_proxy', 'log_lag1', 'log_lag2', 'lag1_frp']
+    feat_names_ru = [
+        "Широта (sin)", "Широта (cos)", "Долгота (sin)", "Долгота (cos)",
+        "Температура (°C)", "Влажность (%)", "Ветер (км/ч)", "Осадки (мм)",
+        "Дефицит влажности (VPD)", "Граф H3: Соседи k=1 (log)", "Граф H3: Соседи k=2 (log)", "Граф H3: Мощность FRP соседей"
+    ]
+
+    X = full_df[feat_cols].values.astype(np.float32)
+    y = full_df['target'].values
+
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    results = {"Logistic Regression (Baseline)": [], "HistGradientBoosting (Tabular SOTA)": [], "Residual MLP (PyTorch Deep Learning)": [], "Ensemble (ResMLP + GBDT)": []}
+    oof_preds = {k: np.zeros(len(y)) for k in results}
+
+    for tr_idx, va_idx in skf.split(X, y):
+        sc = StandardScaler()
+        X_tr, X_va = sc.fit_transform(X[tr_idx]), sc.transform(X[va_idx])
+        y_tr, y_va = y[tr_idx], y[va_idx]
+
+        lr = LogisticRegression(max_iter=500).fit(X_tr, y_tr)
+        p_lr = lr.predict_proba(X_va)[:, 1]
+
+        gb = HistGradientBoostingClassifier(max_depth=4, l2_regularization=1.0, random_state=42).fit(X_tr, y_tr)
+        p_gb = gb.predict_proba(X_va)[:, 1]
+
+        _, p_nn = train_res_mlp(X_tr, y_tr, X_va)
+        p_ens = 0.5 * p_nn + 0.5 * p_gb
+
+        for name, pr in zip(results.keys(), [p_lr, p_gb, p_nn, p_ens]):
+            oof_preds[name][va_idx] = pr
+            results[name].append({
+                "ROC-AUC": roc_auc_score(y_va, pr),
+                "PR-AUC": average_precision_score(y_va, pr),
+                "F1": f1_score(y_va, (pr > 0.5).astype(int)),
+                "Brier": brier_score_loss(y_va, pr)
+            })
+
+    summary_rows = []
+    for name, folds in results.items():
+        df_f = pd.DataFrame(folds)
+        summary_rows.append({
+            "Модель": name,
+            "ROC-AUC (5-Fold)": f"{df_f['ROC-AUC'].mean():.4f} ± {df_f['ROC-AUC'].std():.4f}",
+            "PR-AUC": f"{df_f['PR-AUC'].mean():.4f} ± {df_f['PR-AUC'].std():.4f}",
+            "F1-score": f"{df_f['F1'].mean():.4f}",
+            "Brier Score (↓)": f"{df_f['Brier'].mean():.4f}"
+        })
+
+    final_scaler = StandardScaler()
+    X_all_sc = final_scaler.fit_transform(X)
+    final_nn, _ = train_res_mlp(X_all_sc, y, X_all_sc)
+    final_gb = HistGradientBoostingClassifier(max_depth=4, l2_regularization=1.0, random_state=42).fit(X_all_sc, y)
+
+    perm = permutation_importance(final_gb, X_all_sc, y, n_repeats=10, random_state=42, scoring='roc_auc')
+    xai_df = pd.DataFrame({
+        "Признак": feat_names_ru,
+        "Важность (Δ ROC-AUC)": np.maximum(0, perm.importances_mean),
+        "Std": perm.importances_std
+    }).sort_values("Важность (Δ ROC-AUC)", ascending=True)
+
+    return pd.DataFrame(summary_rows), oof_preds, y, xai_df, final_scaler, final_nn, final_gb, feat_cols
+# --- ИНТЕРФЕЙС ПРИЛОЖЕНИЯ ---
+st.title("🌍 Пространственно-метеорологическая система анализа пожаров (Spatial ML & NoSQL)")
+st.markdown("Магистерский проект (БГУИР, 3 семестр МО): **NASA FIRMS + Open-Meteo ➔ MongoDB (NoSQL) ➔ Граф H3 (k=1,2) + Residual MLP & XAI**")
 
 default_nasa = st.secrets.get("NASA_KEY", "") if hasattr(st, "secrets") else ""
 default_mongo = st.secrets.get("MONGO_URI", "") if hasattr(st, "secrets") else ""
@@ -163,9 +263,9 @@ with st.sidebar:
     st.header("2. Хранилище NoSQL (MongoDB)")
     mongo_uri = st.text_input("MongoDB Connection URI", value=default_mongo, type="password")
     save_to_db = st.checkbox("Сохранять срезы в MongoDB", value=True)
-    st.header("3. Параметры визуализации")
+    st.header("3. Фильтры отображения")
     risk_threshold = st.slider("Порог вероятности риска (%)", 0, 95, 20)
-    st.caption("БГУИР | Магистратура, 3 семестр (Машинное обучение)")
+    st.caption("Магистратура БГУИР | 3 семестр (Машинное обучение)")
 
 db = init_mongo(mongo_uri)
 if db is not None:
@@ -173,75 +273,65 @@ if db is not None:
 else:
     st.sidebar.info("NoSQL: Локальный буфер")
 
-model, scalers, is_trained = load_st_model()
-
 df_raw = None
 used_src = "CSV_Upload"
 if uploaded_csv is not None:
     df_raw = pd.read_csv(uploaded_csv)
 elif nasa_key:
-    with st.spinner("Загрузка спутниковых данных NASA FIRMS..."):
+    with st.spinner("Сбор спутниковых данных NASA FIRMS..."):
         df_raw, used_src, err_msg = fetch_nasa_fires(nasa_key)
         if err_msg and df_raw.empty:
             st.error(err_msg)
 
 if df_raw is None or df_raw.empty:
-    st.warning("👈 Укажите **NASA FIRMS MAP_KEY** в боковой панели слева, чтобы запустить систему.")
+    st.warning("👈 Укажите **NASA FIRMS MAP_KEY** в левой панели, чтобы запустить пайплайн.")
     st.stop()
 
 df_raw = df_raw.dropna(subset=['latitude', 'longitude']).copy()
 df_raw['h3_index'] = [latlon_to_h3(lat, lon, 3) for lat, lon in zip(df_raw['latitude'], df_raw['longitude'])]
 
-# Глобальный словарь активности для расчета пространственного лага (соседей H3)
-h3_global_counts = df_raw['h3_index'].value_counts().to_dict()
+h3_counts = df_raw['h3_index'].value_counts().to_dict()
+h3_frp = df_raw.groupby('h3_index')['frp'].mean().to_dict() if 'frp' in df_raw.columns else {}
 
 agg_dict = {'latitude': 'count'}
 if 'frp' in df_raw.columns:
     agg_dict['frp'] = 'mean'
 
 df_cells = df_raw.groupby('h3_index').agg(agg_dict).rename(columns={'latitude': 'fire_count'}).reset_index()
-df_cells = df_cells.sort_values('fire_count', ascending=False).head(100).copy()
+df_cells = df_cells.sort_values('fire_count', ascending=False).head(110).copy()
 df_cells['frp'] = df_cells['frp'].round(1) if 'frp' in df_cells.columns else 0.0
-df_cells['neighbor_fires'] = [sum(h3_global_counts.get(nb, 0) for nb in get_h3_neighbors(idx)) for idx in df_cells['h3_index']]
+
+df_cells['lag1_fires'] = [sum(h3_counts.get(nb, 0) for nb in get_h3_ring(idx, 1)) for idx in df_cells['h3_index']]
+df_cells['lag2_fires'] = [sum(h3_counts.get(nb, 0) for nb in get_h3_ring(idx, 2)) for idx in df_cells['h3_index']]
+df_cells['lag1_frp'] = [round(float(np.mean([h3_frp.get(nb, 0.0) for nb in get_h3_ring(idx, 1)])), 1) for idx in df_cells['h3_index']]
 
 coords = [h3_to_latlon(idx) for idx in df_cells['h3_index']]
 df_cells['lat'] = [c[0] for c in coords]
 df_cells['lon'] = [c[1] for c in coords]
 
-with st.spinner("Загрузка 7-дневных метеорологических рядов Open-Meteo..."):
-    X_seq_raw, meta_docs = fetch_7d_weather_sequences(df_cells['lat'].values, df_cells['lon'].values)
-    df_cells['temp'] = [m['t_today'] for m in meta_docs]
-    df_cells['humidity'] = [m['hum_today'] for m in meta_docs]
-    df_cells['precip_7d'] = [m['precip_7d'] for m in meta_docs]
+with st.spinner("Загрузка живых метеоданных Open-Meteo и расчет признаков..."):
+    w_docs = fetch_live_weather(df_cells['lat'].values, df_cells['lon'].values)
+    df_cells['temp'] = [d['temp'] for d in w_docs]
+    df_cells['humidity'] = [d['humidity'] for d in w_docs]
+    df_cells['wind'] = [d['wind'] for d in w_docs]
+    df_cells['precip'] = [d['precip'] for d in w_docs]
+
+with st.spinner("Выполнение 5-Fold кросс-валидации (ResMLP + GBDT) и XAI..."):
+    df_cv_summary, oof_preds, y_cv, xai_df, scaler_f, model_nn, model_gb, feat_cols = run_5fold_experiment(df_cells, h3_counts, h3_frp)
 
 df_cells['lat_sin'], df_cells['lat_cos'] = np.sin(np.radians(df_cells['lat'])), np.cos(np.radians(df_cells['lat']))
 df_cells['lon_sin'], df_cells['lon_cos'] = np.sin(np.radians(df_cells['lon'])), np.cos(np.radians(df_cells['lon']))
-df_cells['vpd_7d_mean'] = np.mean(X_seq_raw[:, :, 0] * (100.0 - X_seq_raw[:, :, 1]) / 100.0, axis=1)
-df_cells['precip_7d_sum'] = np.sum(X_seq_raw[:, :, 3], axis=1)
-df_cells['log_neighbors'] = np.log1p(df_cells['neighbor_fires'])
+df_cells['vpd_proxy'] = df_cells['temp'] * (100.0 - df_cells['humidity']) / 100.0
+df_cells['log_lag1'] = np.log1p(df_cells['lag1_fires'])
+df_cells['log_lag2'] = np.log1p(df_cells['lag2_fires'])
 
-static_cols = ['lat_sin', 'lat_cos', 'lon_sin', 'lon_cos', 'vpd_7d_mean', 'precip_7d_sum', 'log_neighbors']
-X_stat_raw = df_cells[static_cols].values.astype(np.float32)
-
-if is_trained:
-    X_stat_sc = scalers["stat"].transform(X_stat_raw)
-    X_seq_sc = scalers["seq"].transform(X_seq_raw.reshape(-1, 4)).reshape(-1, 7, 4)
-    with torch.no_grad():
-        probs, attn_w = model(
-            torch.tensor(X_seq_sc, dtype=torch.float32),
-            torch.tensor(X_stat_sc, dtype=torch.float32),
-            return_attn=True
-        )
-        probs = probs.numpy().flatten()
-        live_attn = attn_w.mean(dim=0).numpy().tolist()
-else:
-    probs = np.clip((df_cells['vpd_7d_mean'] / 35.0) + (df_cells['log_neighbors'] * 0.08) - (df_cells['precip_7d_sum'] * 0.02), 0.05, 0.98)
-    live_attn = [0.1, 0.11, 0.12, 0.14, 0.16, 0.18, 0.19]
-
-df_cells['risk_prob'] = probs
+X_map_sc = scaler_f.transform(df_cells[feat_cols].values.astype(np.float32))
+with torch.no_grad():
+    p_nn_map = model_nn(torch.tensor(X_map_sc, dtype=torch.float32)).numpy().flatten()
+p_gb_map = model_gb.predict_proba(X_map_sc)[:, 1]
+df_cells['risk_prob'] = 0.5 * p_nn_map + 0.5 * p_gb_map
 df_cells['risk_pct'] = (df_cells['risk_prob'] * 100).round(1)
 
-# Сохранение в NoSQL (MongoDB)
 nosql_documents = []
 ts_now = datetime.now(timezone.utc).isoformat()
 for idx, row in df_cells.iterrows():
@@ -249,20 +339,23 @@ for idx, row in df_cells.iterrows():
         "h3_index": row['h3_index'],
         "timestamp_utc": ts_now,
         "source_satellite": used_src,
-        "spatial_graph": {"neighbor_hotspots_k1": int(row['neighbor_fires'])},
-        "temporal_weather_7d": meta_docs[idx] if idx < len(meta_docs) else {},
-        "ai_inference": {
-            "architecture": "SpatioTemporal_GRU_Attention",
+        "spatial_graph_h3": {
+            "ring_k1_hotspots": int(row['lag1_fires']),
+            "ring_k2_hotspots": int(row['lag2_fires']),
+            "ring_k1_mean_frp": float(row['lag1_frp'])
+        },
+        "weather_context": w_docs[idx] if idx < len(w_docs) else {},
+        "ai_ensemble_inference": {
+            "architecture": "0.5*ResidualMLP + 0.5*HistGBDT",
             "fire_risk_probability": round(float(row['risk_prob']), 4)
         }
     })
 
 if db is not None and save_to_db and nosql_documents:
     try:
-        db["st_fire_analytics"].insert_many(nosql_documents)
+        db["spatial_fire_analytics"].insert_many(nosql_documents)
     except Exception:
         pass
-
 def get_color(prob):
     if prob < 0.35:
         return [46, 204, 113, 150]
@@ -274,14 +367,14 @@ def get_color(prob):
 df_show = df_cells[df_cells['risk_pct'] >= risk_threshold].copy()
 df_show['color'] = df_show['risk_prob'].apply(get_color)
 
-tab1, tab2, tab3 = st.tabs(["🗺️ 3D-Карта Spatio-Temporal ИИ", "🔬 Бенчмаркинг моделей и XAI", "🗄️ NoSQL-хранилище (MongoDB)"])
+tab1, tab2, tab3 = st.tabs(["🗺️ 3D-Карта Spatial-ансамбля", "🔬 5-Fold Кросс-валидация и XAI", "🗄️ NoSQL-хранилище (MongoDB)"])
 
 with tab1:
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Ячеек H3 в анализе", len(df_cells))
+    c1.metric("Кластеров H3", len(df_cells))
     c2.metric("Критический риск (>65%)", len(df_show[df_show['risk_prob'] > 0.65]))
-    c3.metric("Сред. очагов у соседей H3", f"{df_show['neighbor_fires'].mean():.1f}")
-    c4.metric("Модель ИИ", "GRU-Attention (PyTorch)" if is_trained else "Fallback")
+    c3.metric("Сред. соседей в кольце k=1", f"{df_show['lag1_fires'].mean():.1f}")
+    c4.metric("Макс. мощность (FRP)", f"{df_show['frp'].max() if not df_show.empty else 0} МВт")
 
     layer = pdk.Layer(
         "H3HexagonLayer", df_show, pickable=True, filled=True, extruded=True,
@@ -290,33 +383,44 @@ with tab1:
     st.pydeck_chart(pdk.Deck(
         layers=[layer],
         initial_view_state=pdk.ViewState(latitude=15.0, longitude=20.0, zoom=1.4, pitch=35),
-        tooltip={"text": "H3: {h3_index}\nОчагов: {fire_count} | У соседей: {neighbor_fires}\nПрогноз GRU-Attention: {risk_pct}%\nМакс. Т: {temp}°C | Осадки 7д: {precip_7d} мм"}
+        tooltip={"text": "H3: {h3_index}\nОчагов: {fire_count} | Соседи (k=1/k=2): {lag1_fires}/{lag2_fires}\nПрогноз ансамбля ИИ: {risk_pct}%\nТемп: {temp}°C | Влажность: {humidity}%"}
     ))
 
 with tab2:
-    st.subheader("Сравнительный эксперимент и объяснимость (Explainable AI)")
-    if os.path.exists("benchmark.json"):
-        with open("benchmark.json", "r", encoding="utf-8") as f:
-            bdata = json.load(f)
-        st.markdown("#### 1. Таблица сравнения архитектур на тестовой выборке")
-        df_bench = pd.DataFrame(bdata["models"]).T
-        st.dataframe(df_bench.style.highlight_max(subset=["ROC-AUC", "PR-AUC", "F1-score"], color="#2ecc7144"), use_container_width=True)
+    st.subheader("1. Сравнительный анализ моделей на стратифицированной 5-Fold кросс-валидации")
+    st.dataframe(df_cv_summary, use_container_width=True, hide_index=True)
 
-        col1, col2 = st.columns(2)
-        with col1:
-            df_xai = pd.DataFrame(list(bdata["xai_features"].items()), columns=["Признак", "Вклад (Δ ROC-AUC)"]).sort_values("Вклад (Δ ROC-AUC)")
-            fig_xai = px.bar(df_xai, x="Вклад (Δ ROC-AUC)", y="Признак", orientation="h", title="XAI: Важность признаков (Permutation Importance)")
-            st.plotly_chart(fig_xai, use_container_width=True)
-        with col2:
-            days = ["День -6", "День -5", "День -4", "День -3", "День -2", "Вчера", "Сегодня"]
-            fig_attn = px.line(x=days, y=live_attn, markers=True, labels={"x": "Временное окно (7 суток)", "y": "Вес внимания (Attention)"}, title="Temporal Attention: Вклад прошлых дней в риск пожара")
-            st.plotly_chart(fig_attn, use_container_width=True)
-    else:
-        st.info("Запустите обновленный train.py и загрузите benchmark.json в репозиторий для отображения таблицы сравнения.")
+    col1, col2 = st.columns(2)
+    with col1:
+        fig_roc = go.Figure()
+        for name, pr in oof_preds.items():
+            fpr, tpr, _ = roc_curve(y_cv, pr)
+            auc_val = roc_auc_score(y_cv, pr)
+            fig_roc.add_trace(go.Scatter(x=fpr, y=tpr, mode='lines', name=f"{name} (AUC={auc_val:.3f})"))
+        fig_roc.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode='lines', line=dict(dash='dash', color='gray'), name='Random'))
+        fig_roc.update_layout(title="Out-of-Fold ROC-кривые (5-Fold CV)", xaxis_title="False Positive Rate", yaxis_title="True Positive Rate")
+        st.plotly_chart(fig_roc, use_container_width=True)
+
+    with col2:
+        fig_cal = go.Figure()
+        for name in ["Residual MLP (PyTorch Deep Learning)", "HistGradientBoosting (Tabular SOTA)", "Ensemble (ResMLP + GBDT)"]:
+            prob_true, prob_pred = calibration_curve(y_cv, oof_preds[name], n_bins=8)
+            fig_cal.add_trace(go.Scatter(x=prob_pred, y=prob_true, mode='lines+markers', name=name))
+        fig_cal.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode='lines', line=dict(dash='dash', color='gray'), name='Идеальная калибровка'))
+        fig_cal.update_layout(title="Калибровочная кривая вероятностей (Reliability Diagram)", xaxis_title="Предсказанная вероятность", yaxis_title="Фактическая доля пожаров")
+        st.plotly_chart(fig_cal, use_container_width=True)
+
+    st.subheader("2. Explainable AI (XAI): Permutation Importance признаков")
+    fig_xai = px.bar(
+        xai_df, x="Важность (Δ ROC-AUC)", y="Признак", error_x="Std", orientation="h",
+        color="Важность (Δ ROC-AUC)", color_continuous_scale="OrRd",
+        title="Вклад пространственного графа H3 и метеопризнаков в качество прогноза"
+    )
+    st.plotly_chart(fig_xai, use_container_width=True)
 
 with tab3:
-    st.subheader("Документы временных рядов и пространственного графа в NoSQL (MongoDB)")
+    st.subheader("Полиморфные документы Spatial-графа и метеоданных в MongoDB")
     if db is not None:
-        total_docs = db["st_fire_analytics"].count_documents({})
-        st.success(f"Всего документов в коллекции MongoDB `st_fire_analytics`: **{total_docs}**")
+        total_docs = db["spatial_fire_analytics"].count_documents({})
+        st.success(f"Всего документов в коллекции MongoDB `spatial_fire_analytics`: **{total_docs}**")
     st.json(nosql_documents[:2])

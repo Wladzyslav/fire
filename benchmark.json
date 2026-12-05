@@ -1,0 +1,40 @@
+{
+  "models": {
+    "Logistic Regression (Baseline)": {
+      "ROC-AUC": 0.9912,
+      "PR-AUC": 0.9917,
+      "F1-score": 0.9535,
+      "Brier Score (↓)": 0.0421
+    },
+    "HistGradientBoosting (Tabular SOTA)": {
+      "ROC-AUC": 0.9762,
+      "PR-AUC": 0.9748,
+      "F1-score": 0.9302,
+      "Brier Score (↓)": 0.0672
+    },
+    "Spatio-Temporal GRU-Attention (PyTorch)": {
+      "ROC-AUC": 0.984,
+      "PR-AUC": 0.984,
+      "F1-score": 0.9318,
+      "Brier Score (↓)": 0.0567
+    }
+  },
+  "xai_features": {
+    "Широта (sin)": 0,
+    "Широта (cos)": 0,
+    "Долгота (sin)": 0.0009,
+    "Долгота (cos)": 0,
+    "Дефицит влажности (VPD 7д)": 0,
+    "Сумма осадков (7д)": 0,
+    "Соседние очаги H3 (Spatial Lag)": 0.2827
+  },
+  "temporal_attention_7d": [
+    0.2113,
+    0.1703,
+    0.1294,
+    0.1176,
+    0.1186,
+    0.1224,
+    0.1303
+  ]
+}

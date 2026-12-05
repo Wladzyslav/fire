@@ -5,13 +5,16 @@ import h3
 import torch
 import torch.nn as nn
 import pydeck as pdk
+import plotly.express as px
 import requests
 import joblib
 import io
 import os
 import time
+from datetime import datetime, timezone
+from pymongo import MongoClient
 
-st.set_page_config(page_title="Global Wildfire AI Monitor", layout="wide")
+st.set_page_config(page_title="Wildfire BigData & AI System", layout="wide")
 
 class FireRiskNet(nn.Module):
     def __init__(self, input_dim):
@@ -36,12 +39,23 @@ def latlon_to_h3(lat, lon, res=3):
 def h3_to_latlon(h3_idx):
     return h3.cell_to_latlng(h3_idx) if hasattr(h3, 'cell_to_latlng') else h3.h3_to_geo(h3_idx)
 
+@st.cache_resource
+def init_mongo(uri):
+    if not uri:
+        return None
+    try:
+        client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+        client.admin.command('ping')
+        return client["wildfire_nosql_db"]
+    except Exception as e:
+        st.sidebar.error(f"Ошибка MongoDB: {e}")
+        return None
 @st.cache_data(ttl=1800)
 def fetch_nasa_fires(api_key):
     domain = "firms.modaps." + "eosdis.nasa.gov"
     path = "/api/area/" + "csv/"
     sources = ["MODIS_NRT", "VIIRS_NOAA20_NRT", "VIIRS_SNPP_NRT"]
-    
+    last_msg = ""
     for src in sources:
         url = "https://" + domain + path + api_key.strip() + "/" + src + "/world/5"
         try:
@@ -56,12 +70,11 @@ def fetch_nasa_fires(api_key):
                 last_msg = f"Ответ NASA ({src}): {text[:120]}"
         except Exception as e:
             last_msg = f"Ошибка запроса ({src}): {e}"
-            
     return pd.DataFrame(), "", last_msg
 
 @st.cache_data(ttl=3600)
 def fetch_live_weather(lats, lons):
-    temps, hums, winds, precips = [], [], [], []
+    weather_docs = []
     batch_size = 25
     w_domain = "api.open-" + "meteo.com"
     w_path = "/v1/forecast?"
@@ -83,19 +96,19 @@ def fetch_live_weather(lats, lons):
                 resp = [resp]
             for item in resp:
                 curr = item.get('current', {})
-                temps.append(curr.get('temperature_2m', 20.0))
-                hums.append(curr.get('relative_humidity_2m', 50.0))
-                winds.append(curr.get('wind_speed_10m', 10.0))
-                precips.append(curr.get('precipitation', 0.0))
-        except Exception as e:
-            st.warning(f"Сбой метео-API на пакете {i}: {e}")
+                weather_docs.append({
+                    "temp": curr.get('temperature_2m', 20.0),
+                    "humidity": curr.get('relative_humidity_2m', 50.0),
+                    "wind": curr.get('wind_speed_10m', 10.0),
+                    "precip": curr.get('precipitation', 0.0),
+                    "raw_meta": {"elevation": item.get("elevation"), "timezone": item.get("timezone")}
+                })
+        except Exception:
             cnt = len(lats[i:i+batch_size])
-            temps.extend([22.0]*cnt)
-            hums.extend([45.0]*cnt)
-            winds.extend([10.0]*cnt)
-            precips.extend([0.0]*cnt)
+            for _ in range(cnt):
+                weather_docs.append({"temp": 22.0, "humidity": 45.0, "wind": 10.0, "precip": 0.0, "raw_meta": {}})
         time.sleep(0.15)
-    return temps, hums, winds, precips
+    return weather_docs
 
 @st.cache_resource
 def load_ai_model():
@@ -106,42 +119,50 @@ def load_ai_model():
         model.eval()
         return model, scaler, True
     return model, None, False
+st.title("🌍 Интеллектуальная система сбора, NoSQL-хранения и анализа пожаров")
+st.markdown("Пайплайн обработки гетерогенных геоданных: **NASA FIRMS + Open-Meteo ➔ MongoDB (NoSQL) ➔ PyTorch MLP ➔ 3D-аналитика**")
 
-st.title("🌍 Нейросетевой мониторинг лесных пожаров (NASA FIRMS + Open-Meteo)")
-st.markdown("Оценка вероятности и интенсивности возгораний на глобальной гексагональной сетке **Uber H3** с помощью **PyTorch MLP**.")
-
-default_key = ""
+default_nasa = ""
+default_mongo = ""
 try:
-    default_key = st.secrets.get("NASA_KEY", "")
+    default_nasa = st.secrets.get("NASA_KEY", "")
+    default_mongo = st.secrets.get("MONGO_URI", "")
 except Exception:
     pass
 
 with st.sidebar:
-    st.header("Источник реальных данных")
-    nasa_key = st.text_input("NASA FIRMS MAP_KEY", value=default_key, type="password")
-    uploaded_csv = st.file_uploader("Или загрузите CSV-файл NASA вручную", type=["csv"])
-    st.markdown("---")
-    st.header("Параметры фильтрации")
+    st.header("1. Источники данных")
+    nasa_key = st.text_input("NASA FIRMS MAP_KEY", value=default_nasa, type="password")
+    uploaded_csv = st.file_uploader("Или загрузите CSV-файл NASA", type=["csv"])
+    
+    st.header("2. Хранилище NoSQL (MongoDB)")
+    mongo_uri = st.text_input("MongoDB Connection URI", value=default_mongo, type="password")
+    save_to_db = st.checkbox("Сохранять новые срезы в MongoDB", value=True)
+    
+    st.header("3. Фильтры анализа")
     risk_threshold = st.slider("Порог вероятности риска (%)", 0, 95, 20)
-    st.markdown("---")
     st.caption("Магистратура БГУИР | Курс «Нейросетевое моделирование»")
+
+db = init_mongo(mongo_uri)
+if db is not None:
+    st.sidebar.success("NoSQL MongoDB: Подключено")
+else:
+    st.sidebar.info("NoSQL: Локальный буфер (введите URI для облачной MongoDB)")
 
 model, scaler, is_trained = load_ai_model()
 
 df_raw = None
+used_src = "CSV_Upload"
 if uploaded_csv is not None:
     df_raw = pd.read_csv(uploaded_csv)
-    st.sidebar.success("Данные загружены из CSV-файла.")
 elif nasa_key:
-    with st.spinner("Опрос спутниковых группировок NASA (MODIS / VIIRS)..."):
+    with st.spinner("Сбор спутниковых данных NASA FIRMS..."):
         df_raw, used_src, err_msg = fetch_nasa_fires(nasa_key)
-        if not df_raw.empty:
-            st.sidebar.success(f"Спутник {used_src}: получено {len(df_raw)} аномалий.")
-        elif err_msg:
+        if err_msg and df_raw.empty:
             st.error(err_msg)
 
 if df_raw is None or df_raw.empty:
-    st.warning("👈 Введите ваш **NASA FIRMS MAP_KEY** в боковой панели слева (или загрузите CSV-файл с сайта NASA), чтобы построить карту по реальным спутниковым данным.")
+    st.warning("👈 Укажите **NASA FIRMS MAP_KEY** в левой панели (или загрузите CSV), чтобы запустить пайплайн сбора и анализа.")
     st.stop()
 
 df_raw = df_raw.dropna(subset=['latitude', 'longitude']).copy()
@@ -152,22 +173,19 @@ if 'frp' in df_raw.columns:
     agg_dict['frp'] = 'mean'
 
 df_cells = df_raw.groupby('h3_index').agg(agg_dict).rename(columns={'latitude': 'fire_count'}).reset_index()
-df_cells = df_cells.sort_values('fire_count', ascending=False).head(150).copy()
-
-if 'frp' not in df_cells.columns:
-    df_cells['frp'] = 0.0
-df_cells['frp'] = df_cells['frp'].round(1)
+df_cells = df_cells.sort_values('fire_count', ascending=False).head(120).copy()
+df_cells['frp'] = df_cells['frp'].round(1) if 'frp' in df_cells.columns else 0.0
 
 coords = [h3_to_latlon(idx) for idx in df_cells['h3_index']]
 df_cells['lat'] = [c[0] for c in coords]
 df_cells['lon'] = [c[1] for c in coords]
 
-with st.spinner("Запрос актуальных метеоданных из Open-Meteo API..."):
-    t, h, w, p = fetch_live_weather(df_cells['lat'].values, df_cells['lon'].values)
-    df_cells['temp'] = t
-    df_cells['humidity'] = h
-    df_cells['wind'] = w
-    df_cells['precip'] = p
+with st.spinner("Сбор метеоданных (JSON) и формирование документов..."):
+    w_docs = fetch_live_weather(df_cells['lat'].values, df_cells['lon'].values)
+    df_cells['temp'] = [d['temp'] for d in w_docs]
+    df_cells['humidity'] = [d['humidity'] for d in w_docs]
+    df_cells['wind'] = [d['wind'] for d in w_docs]
+    df_cells['precip'] = [d['precip'] for d in w_docs]
 
 df_cells['lat_sin'] = np.sin(np.radians(df_cells['lat']))
 df_cells['lat_cos'] = np.cos(np.radians(df_cells['lat']))
@@ -187,6 +205,34 @@ else:
 
 df_cells['risk_prob'] = probs
 df_cells['risk_pct'] = (df_cells['risk_prob'] * 100).round(1)
+
+nosql_documents = []
+timestamp_now = datetime.now(timezone.utc).isoformat()
+for idx, row in df_cells.iterrows():
+    doc = {
+        "h3_index": row['h3_index'],
+        "timestamp_utc": timestamp_now,
+        "source_satellite": used_src,
+        "geometry": {"type": "Point", "coordinates": [round(row['lon'], 4), round(row['lat'], 4)]},
+        "satellite_telemetry": {
+            "active_hotspots": int(row['fire_count']),
+            "mean_frp_mw": float(row['frp'])
+        },
+        "weather_context": w_docs[idx] if idx < len(w_docs) else {},
+        "ai_inference": {
+            "model": "PyTorch_MLP_v1",
+            "fire_risk_probability": round(float(row['risk_prob']), 4),
+            "risk_level": "CRITICAL" if row['risk_prob'] > 0.65 else ("MODERATE" if row['risk_prob'] > 0.35 else "LOW")
+        }
+    }
+    nosql_documents.append(doc)
+
+if db is not None and save_to_db and nosql_documents:
+    try:
+        db["fire_analytics"].insert_many(nosql_documents)
+    except Exception:
+        pass
+
 df_show = df_cells[df_cells['risk_pct'] >= risk_threshold].copy()
 
 def get_color(prob):
@@ -199,34 +245,53 @@ def get_color(prob):
 
 df_show['color'] = df_show['risk_prob'].apply(get_color)
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Активных ячеек H3 (5 дней)", len(df_cells))
-c2.metric("Отображено по фильтру", len(df_show))
-c3.metric("Критический прогноз (>65%)", len(df_show[df_show['risk_prob'] > 0.65]))
-c4.metric("Макс. мощность огня (FRP)", f"{df_show['frp'].max() if not df_show.empty else 0} МВт")
+tab1, tab2, tab3 = st.tabs(["🗺️ 3D-Карта прогноза ИИ", "📊 Аналитика и статистика", "🗄️ NoSQL-хранилище (JSON / MongoDB)"])
 
-layer = pdk.Layer(
-    "H3HexagonLayer",
-    df_show,
-    pickable=True,
-    filled=True,
-    extruded=True,
-    get_hexagon="h3_index",
-    get_fill_color="color",
-    get_elevation="risk_prob",
-    elevation_scale=300000
-)
+with tab1:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Кластеров H3", len(df_cells))
+    c2.metric("Критический риск (>65%)", len(df_show[df_show['risk_prob'] > 0.65]))
+    c3.metric("Макс. мощность (FRP)", f"{df_show['frp'].max() if not df_show.empty else 0} МВт")
+    c4.metric("Документов в срезе", len(nosql_documents))
 
-st.pydeck_chart(pdk.Deck(
-    layers=[layer],
-    initial_view_state=pdk.ViewState(latitude=15.0, longitude=20.0, zoom=1.4, pitch=35),
-    tooltip={
-        "text": (
-            "Ячейка H3: {h3_index}\n"
-            "Очагов со спутника (5д): {fire_count}\n"
-            "Мощность излучения (FRP): {frp} МВт\n"
-            "Прогноз риска ИИ: {risk_pct}%\n"
-            "Температура: {temp} °C | Влажность: {humidity}%"
+    layer = pdk.Layer(
+        "H3HexagonLayer", df_show, pickable=True, filled=True, extruded=True,
+        get_hexagon="h3_index", get_fill_color="color", get_elevation="risk_prob", elevation_scale=300000
+    )
+    st.pydeck_chart(pdk.Deck(
+        layers=[layer],
+        initial_view_state=pdk.ViewState(latitude=15.0, longitude=20.0, zoom=1.4, pitch=35),
+        tooltip={"text": "H3: {h3_index}\nОчагов: {fire_count} | FRP: {frp} МВт\nРиск ИИ: {risk_pct}%\nТемп: {temp}°C | Влажность: {humidity}%"}
+    ))
+
+with tab2:
+    st.subheader("Аналитический срез по метеоусловиям и мощности возгораний")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        fig1 = px.scatter(
+            df_show, x="temp", y="humidity", size="fire_count", color="risk_pct",
+            color_continuous_scale="YlOrRd",
+            labels={"temp": "Температура (°C)", "humidity": "Влажность (%)", "risk_pct": "Риск ИИ (%)"},
+            title="Зависимость риска ИИ от температуры и влажности"
         )
-    }
-))
+        st.plotly_chart(fig1, use_container_width=True)
+    with col_b:
+        fig2 = px.histogram(
+            df_show, x="risk_pct", nbins=15, color_discrete_sequence=["#e74c3c"],
+            labels={"risk_pct": "Прогнозируемая вероятность пожара (%)"},
+            title="Распределение прогнозируемых рисков по ячейкам H3"
+        )
+        st.plotly_chart(fig2, use_container_width=True)
+
+    st.dataframe(df_show[['h3_index', 'lat', 'lon', 'fire_count', 'frp', 'temp', 'humidity', 'wind', 'risk_pct']], use_container_width=True)
+
+with tab3:
+    st.subheader("Структура документов в NoSQL-базе данных")
+    if db is not None:
+        total_docs = db["fire_analytics"].count_documents({})
+        st.success(f"Всего документов в облачной коллекции MongoDB `fire_analytics`: **{total_docs}**")
+    else:
+        st.info("Отображаются сформированные BSON/JSON-документы текущего сеанса (подключите MongoDB URI для постоянного хранения).")
+    
+    st.json(nosql_documents[:3])
+

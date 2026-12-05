@@ -274,8 +274,6 @@ def get_color(prob):
 df_show = df_cells[df_cells['risk_pct'] >= risk_threshold].copy()
 df_show['color'] = df_show['risk_prob'].apply(get_color)
 
-)
-
 tab1, tab2, tab3 = st.tabs(["🗺️ 3D-Карта Spatio-Temporal ИИ", "🔬 Бенчмаркинг моделей и XAI", "🗄️ NoSQL-хранилище (MongoDB)"])
 
 with tab1:

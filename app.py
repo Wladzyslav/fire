@@ -263,9 +263,17 @@ if db is not None and save_to_db and nosql_documents:
     except Exception:
         pass
 
+def get_color(prob):
+    if prob < 0.35:
+        return [46, 204, 113, 150]
+    elif prob < 0.65:
+        return [243, 156, 18, 190]
+    else:
+        return [231, 76, 60, 230]
+
 df_show = df_cells[df_cells['risk_pct'] >= risk_threshold].copy()
-df_show['color'] = df_show['risk_prob'].apply(
-    lambda p: [46, 204, 113, 150] if p < 0.35 else ([243, 156, 18, 190] if p < 0.65 else)
+df_show['color'] = df_show['risk_prob'].apply(get_color)
+
 )
 
 tab1, tab2, tab3 = st.tabs(["🗺️ 3D-Карта Spatio-Temporal ИИ", "🔬 Бенчмаркинг моделей и XAI", "🗄️ NoSQL-хранилище (MongoDB)"])

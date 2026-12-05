@@ -20,15 +20,9 @@ class FireRiskNet(nn.Module):
     def __init__(self, input_dim):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(input_dim, 64),
-            nn.BatchNorm1d(64),
-            nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(64, 32),
-            nn.BatchNorm1d(32),
-            nn.ReLU(),
-            nn.Linear(32, 1),
-            nn.Sigmoid()
+            nn.Linear(input_dim, 64), nn.BatchNorm1d(64), nn.ReLU(), nn.Dropout(0.2),
+            nn.Linear(64, 32), nn.BatchNorm1d(32), nn.ReLU(),
+            nn.Linear(32, 1), nn.Sigmoid()
         )
     def forward(self, x):
         return self.net(x)
@@ -50,13 +44,12 @@ def init_mongo(uri):
     except Exception as e:
         st.sidebar.error(f"Ошибка MongoDB: {e}")
         return None
+
 @st.cache_data(ttl=1800)
 def fetch_nasa_fires(api_key):
     domain = "firms.modaps." + "eosdis.nasa.gov"
     path = "/api/area/" + "csv/"
-    sources = ["MODIS_NRT", "VIIRS_NOAA20_NRT", "VIIRS_SNPP_NRT"]
-    last_msg = ""
-    for src in sources:
+    for src in ["MODIS_NRT", "VIIRS_NOAA20_NRT", "VIIRS_SNPP_NRT"]:
         url = "https://" + domain + path + api_key.strip() + "/" + src + "/world/5"
         try:
             resp = requests.get(url, timeout=25)
@@ -69,23 +62,20 @@ def fetch_nasa_fires(api_key):
             else:
                 last_msg = f"Ответ NASA ({src}): {text[:120]}"
         except Exception as e:
-            last_msg = f"Ошибка запроса ({src}): {e}"
+            last_msg = f"Ошибка ({src}): {e}"
     return pd.DataFrame(), "", last_msg
 
 @st.cache_data(ttl=3600)
 def fetch_live_weather(lats, lons):
     weather_docs = []
-    batch_size = 25
     w_domain = "api.open-" + "meteo.com"
     w_path = "/v1/forecast?"
-    
-    for i in range(0, len(lats), batch_size):
-        lat_str = ",".join(map(str, np.round(lats[i:i+batch_size], 2)))
-        lon_str = ",".join(map(str, np.round(lons[i:i+batch_size], 2)))
+    for i in range(0, len(lats), 25):
+        lat_s = ",".join(map(str, np.round(lats[i:i+25], 2)))
+        lon_s = ",".join(map(str, np.round(lons[i:i+25], 2)))
         url = (
             "https://" + w_domain + w_path
-            + "latitude=" + lat_str
-            + "&longitude=" + lon_str
+            + "latitude=" + lat_s + "&longitude=" + lon_s
             + "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation"
         )
         try:
@@ -104,8 +94,7 @@ def fetch_live_weather(lats, lons):
                     "raw_meta": {"elevation": item.get("elevation"), "timezone": item.get("timezone")}
                 })
         except Exception:
-            cnt = len(lats[i:i+batch_size])
-            for _ in range(cnt):
+            for _ in range(len(lats[i:i+25])):
                 weather_docs.append({"temp": 22.0, "humidity": 45.0, "wind": 10.0, "precip": 0.0, "raw_meta": {}})
         time.sleep(0.15)
     return weather_docs
@@ -122,23 +111,16 @@ def load_ai_model():
 st.title("🌍 Интеллектуальная система сбора, NoSQL-хранения и анализа пожаров")
 st.markdown("Пайплайн обработки гетерогенных геоданных: **NASA FIRMS + Open-Meteo ➔ MongoDB (NoSQL) ➔ PyTorch MLP ➔ 3D-аналитика**")
 
-default_nasa = ""
-default_mongo = ""
-try:
-    default_nasa = st.secrets.get("NASA_KEY", "")
-    default_mongo = st.secrets.get("MONGO_URI", "")
-except Exception:
-    pass
+default_nasa = st.secrets.get("NASA_KEY", "") if hasattr(st, "secrets") else ""
+default_mongo = st.secrets.get("MONGO_URI", "") if hasattr(st, "secrets") else ""
 
 with st.sidebar:
     st.header("1. Источники данных")
     nasa_key = st.text_input("NASA FIRMS MAP_KEY", value=default_nasa, type="password")
     uploaded_csv = st.file_uploader("Или загрузите CSV-файл NASA", type=["csv"])
-    
     st.header("2. Хранилище NoSQL (MongoDB)")
     mongo_uri = st.text_input("MongoDB Connection URI", value=default_mongo, type="password")
     save_to_db = st.checkbox("Сохранять новые срезы в MongoDB", value=True)
-    
     st.header("3. Фильтры анализа")
     risk_threshold = st.slider("Порог вероятности риска (%)", 0, 95, 20)
     st.caption("Магистратура БГУИР | Курс «Нейросетевое моделирование»")
@@ -162,7 +144,7 @@ elif nasa_key:
             st.error(err_msg)
 
 if df_raw is None or df_raw.empty:
-    st.warning("👈 Укажите **NASA FIRMS MAP_KEY** в левой панели (или загрузите CSV), чтобы запустить пайплайн сбора и анализа.")
+    st.warning("👈 Укажите **NASA FIRMS MAP_KEY** в левой панели (или загрузите CSV), чтобы запустить систему.")
     st.stop()
 
 df_raw = df_raw.dropna(subset=['latitude', 'longitude']).copy()
@@ -294,4 +276,3 @@ with tab3:
         st.info("Отображаются сформированные BSON/JSON-документы текущего сеанса (подключите MongoDB URI для постоянного хранения).")
     
     st.json(nosql_documents[:3])
-

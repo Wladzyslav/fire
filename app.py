@@ -8,6 +8,7 @@ import pydeck as pdk
 import plotly.express as px
 import requests
 import joblib
+import certifi
 import io
 import os
 import time
@@ -38,7 +39,11 @@ def init_mongo(uri):
     if not uri:
         return None
     try:
-        client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+        client = MongoClient(
+            uri.strip(),
+            tlsCAFile=certifi.where(),
+            serverSelectionTimeoutMS=5000
+        )
         client.admin.command('ping')
         return client["wildfire_nosql_db"]
     except Exception as e:
@@ -49,6 +54,7 @@ def init_mongo(uri):
 def fetch_nasa_fires(api_key):
     domain = "firms.modaps." + "eosdis.nasa.gov"
     path = "/api/area/" + "csv/"
+    last_msg = ""
     for src in ["MODIS_NRT", "VIIRS_NOAA20_NRT", "VIIRS_SNPP_NRT"]:
         url = "https://" + domain + path + api_key.strip() + "/" + src + "/world/5"
         try:
@@ -111,8 +117,13 @@ def load_ai_model():
 st.title("🌍 Интеллектуальная система сбора, NoSQL-хранения и анализа пожаров")
 st.markdown("Пайплайн обработки гетерогенных геоданных: **NASA FIRMS + Open-Meteo ➔ MongoDB (NoSQL) ➔ PyTorch MLP ➔ 3D-аналитика**")
 
-default_nasa = st.secrets.get("NASA_KEY", "") if hasattr(st, "secrets") else ""
-default_mongo = st.secrets.get("MONGO_URI", "") if hasattr(st, "secrets") else ""
+default_nasa = ""
+default_mongo = ""
+try:
+    default_nasa = st.secrets.get("NASA_KEY", "")
+    default_mongo = st.secrets.get("MONGO_URI", "")
+except Exception:
+    pass
 
 with st.sidebar:
     st.header("1. Источники данных")

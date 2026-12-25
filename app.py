@@ -521,4 +521,62 @@ with tab2:
         fig_roc.update_layout(title="Out-of-Fold ROC-кривые (5-Fold CV)", xaxis_title="False Positive Rate", yaxis_title="True Positive Rate")
         st.plotly_chart(fig_roc, use_container_width=True)
 
-    with col2:
+        with col2:
+        fig_cal = go.Figure()
+        for name in [
+            "Символьный СДУ (Физический контур)",
+            "Residual MLP (PyTorch Deep Learning)",
+            "ГМИП: СДУ + ResMLP + Онтология Лина",
+        ]:
+            prob_true, prob_pred = calibration_curve(y_cv, oof_preds[name], n_bins=8)
+            fig_cal.add_trace(go.Scatter(x=prob_pred, y=prob_true, mode='lines+markers', name=name))
+        fig_cal.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode='lines', line=dict(dash='dash', color='gray'), name='Идеальная калибровка'))
+        fig_cal.update_layout(
+            title="Калибровочная кривая вероятностей (Reliability Diagram)",
+            xaxis_title="Предсказанная вероятность",
+            yaxis_title="Фактическая доля пожаров",
+        )
+        st.plotly_chart(fig_cal, use_container_width=True)
+
+    st.subheader("2. Распределение онтологических режимов и динамического веса α(t)")
+    reg_df = full_map_df.groupby("regime").agg(
+        Число_зон=("h3_index", "count"),
+        Средняя_вероятность=("risk_pct", "mean"),
+        Средний_вес_СДУ_alpha=("alpha_sde", "mean"),
+    ).reset_index()
+    reg_df["Средняя_вероятность"] = reg_df["Средняя_вероятность"].round(1)
+    reg_df["Средний_вес_СДУ_alpha"] = reg_df["Средний_вес_СДУ_alpha"].round(3)
+    st.dataframe(reg_df, use_container_width=True, hide_index=True)
+
+    st.subheader("3. Explainable AI (XAI): Permutation Importance признаков")
+    fig_xai = px.bar(
+        xai_df,
+        x="Важность (Δ ROC-AUC)",
+        y="Признак",
+        error_x="Std",
+        orientation="h",
+        color="Важность (Δ ROC-AUC)",
+        color_continuous_scale="OrRd",
+        title="Вклад пространственного графа H3 и метеопризнаков в качество прогноза",
+    )
+    st.plotly_chart(fig_xai, use_container_width=True)
+with tab3:
+    st.subheader("Архитектура NoSQL (MongoDB): 3 коллекции разноструктурных данных")
+    col_stats = []
+    for cname, desc in [
+        ("raw_satellite_events", "GeoJSON Point + спутниковая телеметрия (NASA FIRMS + NASA EONET)"),
+        ("weather_observations", "Вложенные метеорологические JSON-документы и метаданные (Open-Meteo)"),
+        ("hybrid_spatial_analytics", "Граф Uber H3 (k=1,2), режим онтологии Лина, вес α(t) и 95% конформный ДИ"),
+    ]:
+        cnt = db[cname].count_documents({}) if db is not None else 0
+        col_stats.append({"Коллекция MongoDB": cname, "Структура документа": desc, "Записей в кластере": cnt})
+    st.dataframe(pd.DataFrame(col_stats), use_container_width=True, hide_index=True)
+
+    c_left, c_right = st.columns(2)
+    with c_left:
+        st.markdown("**Пример документа 1: `raw_satellite_events` (GeoJSON)**")
+        st.json(nosql_raw_sat[:1])
+    with c_right:
+        st.markdown("**Пример документа 2: `hybrid_spatial_analytics` (ГМИП + H3)**")
+        st.json(nosql_analytics[:1])
+

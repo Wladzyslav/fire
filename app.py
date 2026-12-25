@@ -521,8 +521,9 @@ with tab2:
         fig_roc.update_layout(title="Out-of-Fold ROC-кривые (5-Fold CV)", xaxis_title="False Positive Rate", yaxis_title="True Positive Rate")
         st.plotly_chart(fig_roc, use_container_width=True)
 
-        with col2:
+    with col2:
         fig_cal = go.Figure()
+
         for name in [
             "Символьный СДУ (Физический контур)",
             "Residual MLP (PyTorch Deep Learning)",
